@@ -44,6 +44,9 @@ Fingerprint | Device | Profile
 
 ## **GE Z-Wave Switch/Dimmer/Fan/Outlet (ge-zwave-switch)**
 
+Dimmer profiles support relative level commands. See [BILRESA relative dimming](ge-zwave-switch/BILRESA.md)
+for installation, testing, and known SmartThings limitations.
+
 Profiles:
 
 - ge-________-legacy
