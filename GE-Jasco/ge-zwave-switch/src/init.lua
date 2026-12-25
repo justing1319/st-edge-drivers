@@ -22,6 +22,7 @@ local defaults = require "st.zwave.defaults"
 local constants = require "st.zwave.constants"
 --- @type st.utils
 local utils = require "st.utils"
+local log = require "log"
 --- @type st.zwave.CommandClass.Association
 local Association = (require "st.zwave.CommandClass.Association")({ version=2 })
 --- @type st.zwave.CommandClass.Basic
@@ -36,6 +37,14 @@ local SwitchBinary = (require "st.zwave.CommandClass.SwitchBinary")({version=2,s
 local SwitchMultilevel = (require "st.zwave.CommandClass.SwitchMultilevel")({version=4,strict=true})
 local preferencesMap = require "preferences"
 local splitAssocString = require "split_assoc_string"
+
+local function pending_key(component)
+  return "relative_level_" .. (component or "main")
+end
+
+local function clear_pending(device, component)
+  device:set_field(pending_key(component), nil)
+end
 
 --- @param driver st.zwave.Driver
 --- @param device st.zwave.Device
@@ -94,6 +103,7 @@ end
 --- @param driver st.zwave.Driver
 --- @param device st.zwave.Device
 local function basic_set(driver, device, cmd)
+  clear_pending(device, "main")
   local evt = capabilities.button.button.pushed_2x()
   evt.state_change = true
   device:emit_event(evt)
@@ -143,6 +153,7 @@ end
 ---           args={key_attributes="KEY_PRESSED_1_TIME",
 ---                 scene_number=0, sequence_number=0, slow_refresh=false}
 local function central_scene_notification_handler(self, device, cmd)
+  clear_pending(device, "main")
   local button_number = 1
   if ( cmd.args.scene_number ~= nil and cmd.args.scene_number ~= 0 ) then
     button_number = cmd.args.scene_number
@@ -236,13 +247,16 @@ local function switch_set_helper(driver, device, value, command)
     device:send_to_component(get, command.component)
   end
   device.thread:call_with_delay(delay, query_device)
+  return delay
 end
 
 local function on_handler(driver, device, command)
+  clear_pending(device, command.component)
   switch_set_helper(driver, device, SwitchBinary.value.ON_ENABLE, command)
 end
 
 local function off_handler(driver, device, command)
+  clear_pending(device, command.component)
   switch_set_helper(driver, device, SwitchBinary.value.OFF_DISABLE, command)
 end
 
@@ -268,6 +282,73 @@ local function switch_level_handler(driver, device, command)
     device:send_to_component(get, command.component)
   end
   device.thread:call_with_delay(delay, query_level)
+  return delay
+end
+
+local function set_level_handler(driver, device, command)
+  clear_pending(device, command.component)
+  switch_level_handler(driver, device, command)
+end
+
+local function step_level_handler(driver, device, command)
+  local component = command.component or "main"
+  local step = command.args.stepSize
+  if type(step) ~= "number" or step ~= math.floor(step) or step < -100 or step > 100 then
+    log.warn("Invalid relative dimming step")
+    return
+  end
+  if step == 0 then return end
+  if tonumber((device.preferences or {}).switchMode) == 1 then
+    log.warn("Relative dimming is unavailable while switch mode is enabled")
+    return
+  end
+
+  local key = pending_key(component)
+  local pending = device:get_field(key)
+  local current = pending and pending.level
+  if current == nil then
+    local switch = device:get_latest_state(component, "switch", "switch")
+    if switch == "off" then
+      current = 0
+    elseif switch == "on" then
+      current = device:get_latest_state(component, "switchLevel", "level")
+    end
+    if current == nil then
+      log.warn("Cannot apply relative dimming without a known switch and level state; refreshing")
+      device:refresh()
+      return
+    end
+  end
+
+  local prefs = device.preferences or {}
+  local minimum = utils.clamp_value(tonumber(prefs.minDim) or 1, 1, 99)
+  local maximum = utils.clamp_value(tonumber(prefs.maxBright) or 99, 1, 99)
+  if minimum > maximum then
+    log.warn("Cannot apply relative dimming: minimum exceeds maximum")
+    return
+  end
+  -- Z-Wave level 99 is reported as 100 by the default level handler.
+  if maximum == 99 then maximum = 100 end
+  local target = current + step
+  if target > 0 then target = utils.clamp_value(target, minimum, maximum) else target = 0 end
+  if target == 99 then
+    target = step < 0 and minimum < 99 and 98 or 100
+  end
+  if target == current then return end
+
+  local delay
+  if target == 0 then
+    delay = switch_set_helper(driver, device, SwitchBinary.value.OFF_DISABLE, {component = component, args = {}})
+  else
+    delay = switch_level_handler(driver, device, {component = component, args = {level = target}})
+  end
+
+  -- Keep the requested target across a burst, without publishing an unconfirmed state.
+  local new_pending = {level = target}
+  device:set_field(key, new_pending)
+  device.thread:call_with_delay(delay + 2, function()
+    if device:get_field(key) == new_pending then clear_pending(device, component) end
+  end)
 end
 
 local driver_template = {
@@ -286,12 +367,16 @@ local driver_template = {
       [capabilities.switch.commands.off.NAME] = off_handler,
     },
     [capabilities.switchLevel.ID] = {
-      [capabilities.switchLevel.commands.setLevel.NAME] = switch_level_handler,
+      [capabilities.switchLevel.commands.setLevel.NAME] = set_level_handler,
+    },
+    [capabilities.statelessSwitchLevelStep.ID] = {
+      [capabilities.statelessSwitchLevelStep.commands.stepLevel.NAME] = step_level_handler,
     },
   },
   supported_capabilities = {
     capabilities.switch,
     capabilities.switchLevel,
+    capabilities.statelessSwitchLevelStep,
     capabilities.fanSpeed,
     capabilities.refresh,
     capabilities.button,
